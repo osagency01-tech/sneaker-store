@@ -55,6 +55,117 @@ export async function toggleProductStatus(productId: string, active: boolean) {
   return { ok: true };
 }
 
+
+const createProductSchema = z.object({
+  name: z.string().trim().min(2).max(120),
+  brand: z.string().trim().max(80).nullable(),
+  price: z.number().int().nonnegative(),
+  compareAtPrice: z.number().int().nonnegative().nullable(),
+  description: z.string().trim().max(4000).nullable(),
+  categoryId: z.string().uuid().nullable(),
+  status: z.enum(["active", "draft"]),
+  sizes: z.array(z.string().trim().min(1).max(12)).max(30),
+  stock: z.number().int().nonnegative().max(100000),
+});
+
+function makeProductSlug(value: string) {
+  const base = value.normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "") || "produit";
+  return `${base}-${Date.now().toString(36)}`;
+}
+
+/* Création d'un produit depuis l'administration. Les fichiers reçus depuis
+   le formulaire sont optimisés en WebP puis stockés dans Supabase Storage. */
+export async function createProduct(formData: FormData) {
+  const admin = await getAdmin();
+  if (!admin) return { ok: false, error: "Non autorisé." };
+
+  const rawSizes = String(formData.get("sizes") ?? "");
+  const parsed = createProductSchema.safeParse({
+    name: String(formData.get("name") ?? ""),
+    brand: String(formData.get("brand") ?? "").trim() || null,
+    price: Number(formData.get("price")),
+    compareAtPrice: String(formData.get("compareAtPrice") ?? "").trim() === "" ? null : Number(formData.get("compareAtPrice")),
+    description: String(formData.get("description") ?? "").trim() || null,
+    categoryId: String(formData.get("categoryId") ?? "").trim() || null,
+    status: String(formData.get("status") ?? "draft"),
+    sizes: [...new Set(rawSizes.split(",").map((v) => v.trim()).filter(Boolean))],
+    stock: Number(formData.get("stock") ?? 0),
+  });
+  if (!parsed.success) return { ok: false, error: parsed.error.issues[0]?.message ?? "Informations invalides." };
+
+  const values = parsed.data;
+  if (values.compareAtPrice !== null && values.compareAtPrice <= values.price) {
+    return { ok: false, error: "Le prix barré doit être supérieur au prix de vente." };
+  }
+
+  const files = formData.getAll("images").filter((entry): entry is File => entry instanceof File && entry.size > 0);
+  if (files.length > 8) return { ok: false, error: "Tu peux importer 8 photos maximum par produit." };
+  const totalBytes = files.reduce((sum, file) => sum + file.size, 0);
+  if (totalBytes > 900 * 1024) return { ok: false, error: "Les photos sont trop lourdes. Sélectionne des images compressées (900 Ko maximum au total)." };
+  for (const file of files) {
+    if (!file.type.startsWith("image/")) return { ok: false, error: "Un des fichiers sélectionnés n'est pas une image." };
+  }
+
+  const db = createAdminClient();
+  const slug = makeProductSlug(values.name);
+  const { data: product, error: productError } = await db.from("products").insert({
+    name: values.name,
+    slug,
+    brand: values.brand,
+    price: values.price,
+    compare_at_price: values.compareAtPrice,
+    description: values.description,
+    category_id: values.categoryId,
+    status: values.status,
+  }).select("id").single();
+  if (productError || !product) return { ok: false, error: productError?.message ?? "Création du produit impossible." };
+
+  if (values.sizes.length) {
+    const { error } = await db.from("product_variants").insert(values.sizes.map((size) => ({
+      product_id: product.id, size, stock: values.stock,
+    })));
+    if (error) {
+      await db.from("products").delete().eq("id", product.id);
+      return { ok: false, error: `Impossible d'enregistrer les pointures : ${error.message}` };
+    }
+  }
+
+  if (files.length) {
+    await ensureImageBucket(db);
+    const imageRows: { product_id: string; url: string; position: number }[] = [];
+    for (let index = 0; index < files.length; index++) {
+      try {
+        const input = Buffer.from(await files[index].arrayBuffer());
+        const output = await sharp(input, { limitInputPixels: 25_000_000 })
+          .rotate()
+          .resize({ width: MAX_DIMENSION, height: MAX_DIMENSION, fit: "inside", withoutEnlargement: true })
+          .webp({ quality: WEBP_QUALITY })
+          .toBuffer();
+        const path = `${slug}/${Date.now()}-${index}.webp`;
+        const { error: uploadError } = await db.storage.from(IMAGE_BUCKET).upload(path, output, {
+          contentType: "image/webp", cacheControl: IMAGE_CACHE_CONTROL, upsert: false,
+        });
+        if (uploadError) throw new Error(uploadError.message);
+        const { data: publicData } = db.storage.from(IMAGE_BUCKET).getPublicUrl(path);
+        imageRows.push({ product_id: product.id, url: publicData.publicUrl, position: index });
+      } catch (error) {
+        await db.from("products").delete().eq("id", product.id);
+        return { ok: false, error: error instanceof Error ? error.message : "Import d'une photo impossible." };
+      }
+    }
+    const { error: imagesError } = await db.from("product_images").insert(imageRows);
+    if (imagesError) {
+      await db.from("products").delete().eq("id", product.id);
+      return { ok: false, error: imagesError.message };
+    }
+  }
+
+  revalidatePath("/admin/products");
+  revalidatePath("/", "layout");
+  return { ok: true };
+}
+
 const updateProductSchema = z.object({
   name: z.string().trim().min(2).max(120),
   price: z.number().int().nonnegative(),

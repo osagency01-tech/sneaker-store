@@ -1,11 +1,13 @@
 import { getAllProducts } from "@/lib/admin-data";
+import { getCategories } from "@/lib/catalog";
 import { ProductRow } from "@/components/admin/ProductRow";
+import { CreateProductForm } from "@/components/admin/CreateProductForm";
 
 export const dynamic = "force-dynamic";
 export const metadata = { title: "Produits" };
 
 export default async function AdminProducts() {
-  const products = await getAllProducts();
+  const [products, categories] = await Promise.all([getAllProducts(), getCategories()]);
 
   return (
     <div>
@@ -13,6 +15,8 @@ export default async function AdminProducts() {
         <h1 className="display text-2xl">Produits</h1>
         <span className="tech text-sm text-ink-faint">{products.length}</span>
       </div>
+
+      <CreateProductForm categories={categories} />
 
       <div className="mt-5 space-y-3">
         {products.map((p: any) => {
